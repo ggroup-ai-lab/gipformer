@@ -10,6 +10,7 @@ Usage:
     python infer_pytorch.py --audio data/audio1.wav --model-dir ./huggingface/gipformer1.5-68M-rnnt
     python infer_pytorch.py --audio file1.wav file2.wav
     python infer_pytorch.py --audio data/audio1.wav --decoding-method modified_beam_search
+    python infer_pytorch.py --audio data/audio1.wav --streaming
 """
 
 import argparse
@@ -36,13 +37,28 @@ except ImportError:
     print("Install it with: pip install huggingface_hub")
     sys.exit(1)
 
-# HuggingFace repo per model version. Both repos use the same canonical
+# HuggingFace repo per model version. All repos use the same canonical
 # filenames (model.pt, bpe.model, tokens.txt).
 REPO_IDS = {
     "1": "g-group-ai-lab/gipformer-68M-rnnt",
     "1.5": "g-group-ai-lab/gipformer1.5-68M-rnnt",
 }
+# Streaming (causal) models.
+STREAMING_REPO_IDS = {
+    "1.5": "g-group-ai-lab/gipformer1.5-68M-rnnt-streaming",
+}
 DEFAULT_VERSION = "1.5"
+
+# Encoder settings of the streaming model: causal Zipformer, 32-frame chunks
+# (640 ms) and 128 frames (2.56 s) of left context, frames at 50 Hz.
+STREAMING_MODEL_ARGS = {
+    "causal": True,
+    "chunk_size": "32",
+    "left_context_frames": "128",
+}
+# Feature frames of silence appended for a causal model so it can finish its
+# last chunk (same as icefall's zipformer/decode.py).
+CAUSAL_TAIL_FRAMES = 30
 
 ICEFALL_REPO = "https://github.com/k2-fsa/icefall.git"
 SAMPLE_RATE = 16000
@@ -149,13 +165,16 @@ def setup_icefall(icefall_dir: Path) -> None:
             sys.path.insert(0, p)
 
 
-def load_model_files(version: str = DEFAULT_VERSION, model_dir: str = None) -> dict:
+def load_model_files(
+    version: str = DEFAULT_VERSION, model_dir: str = None, streaming: bool = False
+) -> dict:
     """Resolve the PyTorch model files, downloading them from HuggingFace if needed.
 
     Args:
-        version: Model version key, see REPO_IDS.
+        version: Model version key, see REPO_IDS and STREAMING_REPO_IDS.
         model_dir: Local directory holding the model files. When given, nothing
             is downloaded and the files are read straight from disk.
+        streaming: Fetch the streaming model of `version` instead of the offline one.
 
     Returns:
         Dict with local paths to the checkpoint, bpe model, and tokens files.
@@ -176,7 +195,7 @@ def load_model_files(version: str = DEFAULT_VERSION, model_dir: str = None) -> d
             paths[key] = str(path)
         return paths
 
-    repo_id = REPO_IDS[version]
+    repo_id = (STREAMING_REPO_IDS if streaming else REPO_IDS)[version]
     print(f"Downloading model from {repo_id}...")
     try:
         paths = {
@@ -223,7 +242,8 @@ def main():
         "  python infer_pytorch.py --audio data/audio1.wav --device cuda\n"
         "  python infer_pytorch.py --audio data/audio1.wav --version 1\n"
         "  python infer_pytorch.py --audio data/audio1.wav --model-dir ./local/model\n"
-        "  python infer_pytorch.py --audio f1.wav f2.wav\n",
+        "  python infer_pytorch.py --audio f1.wav f2.wav\n"
+        "  python infer_pytorch.py --audio data/audio1.wav --streaming\n",
     )
     parser.add_argument(
         "--audio",
@@ -271,6 +291,14 @@ def main():
         help="Decoder context size (default: 2)",
     )
     parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="Use the streaming model. The encoder runs causally on 640 ms "
+        "chunks with 2.56 s of left context, as in live streaming, over the "
+        "whole file at once (simulated streaming). For live audio, use "
+        "infer_onnx.py --streaming",
+    )
+    parser.add_argument(
         "--icefall-dir",
         type=str,
         default=str(DEFAULT_ICEFALL_DIR),
@@ -279,6 +307,12 @@ def main():
 
     add_model_arguments(parser)
     args = parser.parse_args()
+
+    if args.streaming and not args.model_dir and args.version not in STREAMING_REPO_IDS:
+        parser.error(
+            f"there is no streaming model for version {args.version} "
+            f"(available: {', '.join(sorted(STREAMING_REPO_IDS))})"
+        )
 
     # Build params (temporarily point GIT_DIR to icefall to avoid git warnings)
     old_git_dir = os.environ.get("GIT_DIR")
@@ -289,9 +323,11 @@ def main():
     else:
         os.environ["GIT_DIR"] = old_git_dir
     params.update(vars(args))
+    if args.streaming:
+        params.update(STREAMING_MODEL_ARGS)
 
     # Resolve model files
-    model_paths = load_model_files(args.version, args.model_dir)
+    model_paths = load_model_files(args.version, args.model_dir, args.streaming)
 
     # Token table (for blank_id and vocab_size)
     token_table = k2.SymbolTable.from_file(model_paths["tokens"])
@@ -321,10 +357,23 @@ def main():
     checkpoint = torch.load(
         model_paths["checkpoint"], map_location="cpu", weights_only=False
     )
-    if isinstance(checkpoint, dict) and "model" in checkpoint:
-        model.load_state_dict(checkpoint["model"], strict=False)
-    else:
-        model.load_state_dict(checkpoint, strict=False)
+    state_dict = (
+        checkpoint["model"]
+        if isinstance(checkpoint, dict) and "model" in checkpoint
+        else checkpoint
+    )
+    # strict=False only to skip heads unused at inference (e.g. ctc_output);
+    # a weight the model needs but the checkpoint lacks means a mismatch.
+    missing = model.load_state_dict(state_dict, strict=False).missing_keys
+    if missing:
+        hint = (
+            "pass --streaming for a streaming model"
+            if not params.causal
+            else "this checkpoint is not a streaming model; drop --streaming"
+        )
+        print(f"Error: the checkpoint does not match the model ({hint}).")
+        print(f"Missing weights: {', '.join(missing[:3])}, ... ({len(missing)} total)")
+        sys.exit(1)
 
     model.to(device)
     model.eval()
@@ -363,6 +412,13 @@ def main():
             features = pad_sequence(
                 features, batch_first=True, padding_value=math.log(1e-10)
             )
+            if params.causal:
+                features = torch.nn.functional.pad(
+                    features,
+                    pad=(0, 0, 0, CAUSAL_TAIL_FRAMES),
+                    value=math.log(1e-10),
+                )
+                feature_lengths += CAUSAL_TAIL_FRAMES
 
             # Encode
             encoder_out, encoder_out_lens = model.forward_encoder(
