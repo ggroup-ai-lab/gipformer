@@ -4,9 +4,9 @@ version = "0.1.0"
 description = "Efficient Vietnamese speech recognition — 68M RNN-T (Zipformer Transducer)"
 readme = "README.md"
 requires-python = ">=3.9,<3.14"
-license = { text = "MIT" }
+license = { text = "CC-BY-NC-4.0" }
 authors = [{ name = "G-Group AI Lab" }]
-keywords = ["asr", "speech-recognition", "vietnamese", "rnnt", "zipformer", "onnx"]
+keywords = ["asr", "speech-recognition", "vietnamese", "rnnt", "zipformer", "onnx", "streaming"]
 
 # Core — ONNX inference (cross-platform: CPU / GPU / mobile / embedded).
 # This is everything you need to run `infer_onnx.py`.
